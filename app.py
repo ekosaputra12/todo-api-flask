@@ -2,103 +2,176 @@
 from flask import Flask, jsonify, request
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy_serializer import SerializerMixin
+from flask_bcrypt import Bcrypt
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
 import os
 
 # =======================================================
-# BAGIAN 1: KONFIGURASI APLIKASI DAN DATABASE
+# BAGIAN 1: KONFIGURASI APLIKASI
 # =======================================================
 
-# Dapatkan path absolut dari folder saat ini
 basedir = os.path.abspath(os.path.dirname(__file__))
 
 app = Flask(__name__)
-# Konfigurasi database SQLite, disimpan di file 'database.db'
-# di dalam folder proyek
+# Konfigurasi database SQLite
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(basedir, 'database.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
-# Inisialisasi objek SQLAlchemy (ORM)
+# =======================================================
+# BAGIAN 2: KONFIGURASI LIBRARY BARU (JWT & BCRYPT)
+# =======================================================
+
+app.config['JWT_SECRET_KEY'] = 'kunci-rahasia-super-aman-dan-sulit-ditebak'
+
 db = SQLAlchemy(app)
+bcrypt = Bcrypt(app)
+jwt = JWTManager(app)
 
 # =======================================================
-# BAGIAN 2: MODEL DATABASE (MENGGANTIKAN CLASS 'Task' LAMA)
+# BAGIAN 3: MODEL DATABASE (User dan Task)
 # =======================================================
 
-# SerializerMixin membantu kita mengubah data model ke JSON
+class User(db.Model):
+    """Mewakili tabel 'users' di database."""
+    __tablename__ = 'users'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(128), nullable=False)
+    
+    tasks = db.relationship('Task', backref='owner', lazy=True)
+
+    def set_password(self, password):
+        """Membuat hash password."""
+        self.password_hash = bcrypt.generate_password_hash(password).decode('utf-8')
+
+    def check_password(self, password):
+        """Memeriksa hash password."""
+        return bcrypt.check_password_hash(self.password_hash, password)
+
 class Task(db.Model, SerializerMixin):
-    """
-    Mewakili tabel 'tasks' di database.
-    db.Model adalah class dasar dari SQLAlchemy.
-    """
+    """Mewakili tabel 'tasks' di database."""
     __tablename__ = 'tasks'
     
-    # Mendefinisikan kolom-kolom tabel
     id = db.Column(db.Integer, primary_key=True)
     description = db.Column(db.String(200), nullable=False)
-
-    # __init__ tidak diperlukan lagi, SQLAlchemy menanganinya.
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     
-    # Beri tahu serializer kolom mana yang boleh diubah ke JSON
-    serialize_rules = ('-id',) # Kita akan tampilkan ID secara manual jika perlu
+    serialize_rules = ('-owner',) 
 
 # =======================================================
-# BAGIAN 3: ENDPOINT API (URL)
-# Logika dipindahkan dari class TodoList lama ke sini.
+# BAGIAN 4: ENDPOINT AUTENTIKASI BARU
+# =======================================================
+
+@app.route('/register', methods=['POST'])
+def register():
+    """Endpoint untuk mendaftarkan user baru."""
+    try:
+        data = request.get_json()
+        username = data.get('username')
+        password = data.get('password')
+
+        if not username or not password:
+            return jsonify({'error': 'Username dan password diperlukan'}), 400
+
+        if User.query.filter_by(username=username).first():
+            return jsonify({'error': 'Username sudah digunakan'}), 409
+
+        new_user = User(username=username)
+        new_user.set_password(password)
+        
+        db.session.add(new_user)
+        db.session.commit()
+        
+        return jsonify({'message': f'User {username} berhasil terdaftar'}), 201
+        
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': f'Gagal mendaftar: {str(e)}'}), 500
+
+@app.route('/login', methods=['POST'])
+def login():
+    """Endpoint untuk login dan mendapatkan token JWT."""
+    try:
+        data = request.get_json()
+        username = data.get('username')
+        password = data.get('password')
+
+        if not username or not password:
+            return jsonify({'error': 'Username dan password diperlukan'}), 400
+
+        user = User.query.filter_by(username=username).first()
+
+        if user is None or not user.check_password(password):
+            return jsonify({'error': 'Username atau password salah'}), 401
+
+        # PERBAIKAN: Ubah user.id (Integer) menjadi String
+        access_token = create_access_token(identity=str(user.id))
+        
+        return jsonify(access_token=access_token)
+        
+    except Exception as e:
+        return jsonify({'error': f'Gagal login: {str(e)}'}), 500
+
+# =======================================================
+# BAGIAN 5: ENDPOINT TASKS (SEKARANG DIAMANKAN)
 # =======================================================
 
 @app.route('/tasks', methods=['GET'])
+@jwt_required()
 def get_tasks():
-    """Endpoint untuk MELIHAT semua tugas."""
-    # Versi ORM dari: "SELECT * FROM tasks"
-    all_tasks = Task.query.all()
+    """Endpoint untuk MELIHAT semua tugas (hanya milik user yang login)."""
+    # PERBAIKAN: Ambil ID sebagai string, lalu ubah ke integer
+    current_user_id_str = get_jwt_identity()
+    current_user_id = int(current_user_id_str)
     
-    # Gunakan SerializerMixin (.to_dict()) untuk mengubah list objek Task
-    # menjadi list dictionary Python
-    tasks_as_dict = [task.to_dict(rules=('-id',)) for task in all_tasks]
+    tasks = Task.query.filter_by(user_id=current_user_id).all()
     
-    # Ubah ID secara manual (karena serializer kita mengabaikannya)
-    for i, task_obj in enumerate(all_tasks):
-        tasks_as_dict[i]['id'] = task_obj.id
-        
+    tasks_as_dict = [task.to_dict(rules=('-owner.tasks',)) for task in tasks]
     return jsonify(tasks_as_dict)
 
 @app.route('/tasks', methods=['POST'])
+@jwt_required()
 def add_new_task():
-    """Endpoint untuk MENAMBAH tugas baru."""
+    """Endpoint untuk MENAMBAH tugas baru (untuk user yang login)."""
+    # PERBAIKAN: Ambil ID sebagai string, lalu ubah ke integer
+    current_user_id_str = get_jwt_identity()
+    current_user_id = int(current_user_id_str)
+    
     try:
         data = request.get_json()
         if not data or 'description' not in data or not data['description']:
             return jsonify({'error': 'Data tidak valid, "description" tidak boleh kosong.'}), 400
         
-        # Buat objek Task baru
-        new_task = Task(description=data['description'])
+        new_task = Task(description=data['description'], user_id=current_user_id)
         
-        # Versi ORM dari: "INSERT INTO ..."
         db.session.add(new_task)
         db.session.commit()
         
         return jsonify({'message': f'Tugas "{new_task.description}" berhasil ditambahkan'}), 201
         
     except Exception as e:
-        db.session.rollback() # Batalkan perubahan jika terjadi error
-        print(f"Terjadi error saat POST: {e}")
-        return jsonify({'error': 'Gagal memproses request.'}), 500
+        db.session.rollback()
+        return jsonify({'error': f'Gagal memproses request: {str(e)}'}), 500
 
 @app.route('/tasks/<int:task_id>', methods=['PUT'])
+@jwt_required()
 def update_task_endpoint(task_id):
-    """Endpoint untuk MENGUBAH sebuah tugas berdasarkan ID."""
+    """Endpoint untuk MENGUBAH sebuah tugas (hanya milik user)."""
+    # PERBAIKAN: Ambil ID sebagai string, lalu ubah ke integer
+    current_user_id_str = get_jwt_identity()
+    current_user_id = int(current_user_id_str)
+    
     try:
-        # Versi ORM dari: "SELECT * FROM tasks WHERE id = ?"
-        task_to_update = db.session.get(Task, task_id)
+        task_to_update = Task.query.filter_by(id=task_id, user_id=current_user_id).first()
         
         if task_to_update is None:
-            return jsonify({'error': 'Tugas tidak ditemukan'}), 404
+            return jsonify({'error': 'Tugas tidak ditemukan atau bukan milik Anda'}), 404
             
         data = request.get_json()
         if not data or 'description' not in data or not data['description']:
             return jsonify({'error': 'Data tidak valid, "description" tidak boleh kosong.'}), 400
         
-        # Versi ORM dari: "UPDATE tasks SET ..."
         task_to_update.description = data['description']
         db.session.commit()
         
@@ -106,20 +179,22 @@ def update_task_endpoint(task_id):
         
     except Exception as e:
         db.session.rollback()
-        print(f"Terjadi error saat PUT: {e}")
-        return jsonify({'error': 'Gagal memproses request.'}), 500
+        return jsonify({'error': f'Gagal memproses request: {str(e)}'}), 500
 
 @app.route('/tasks/<int:task_id>', methods=['DELETE'])
+@jwt_required()
 def delete_task_endpoint(task_id):
-    """Endpoint untuk MENGHAPUS sebuah tugas berdasarkan ID."""
+    """Endpoint untuk MENGHAPUS sebuah tugas (hanya milik user)."""
+    # PERBAIKAN: Ambil ID sebagai string, lalu ubah ke integer
+    current_user_id_str = get_jwt_identity()
+    current_user_id = int(current_user_id_str)
+    
     try:
-        # Versi ORM: "SELECT * FROM tasks WHERE id = ?"
-        task_to_delete = db.session.get(Task, task_id)
+        task_to_delete = Task.query.filter_by(id=task_id, user_id=current_user_id).first()
         
         if task_to_delete is None:
-            return jsonify({'error': 'Tugas tidak ditemukan'}), 404
+            return jsonify({'error': 'Tugas tidak ditemukan atau bukan milik Anda'}), 404
             
-        # Versi ORM dari: "DELETE FROM tasks WHERE id = ?"
         db.session.delete(task_to_delete)
         db.session.commit()
         
@@ -127,19 +202,15 @@ def delete_task_endpoint(task_id):
         
     except Exception as e:
         db.session.rollback()
-        print(f"Terjadi error saat DELETE: {e}")
-        return jsonify({'error': 'Gagal memproses request.'}), 500
+        return jsonify({'error': f'Gagal memproses request: {str(e)}'}), 500
 
 # =======================================================
-# BAGIAN 4: INISIALISASI DATABASE & MENJALANKAN SERVER
+# BAGIAN 6: MENJALANKAN SERVER
 # =======================================================
 
-# Blok ini hanya berjalan jika file dieksekusi langsung (bukan di-import)
 if __name__ == '__main__':
-    # Perintah khusus untuk membuat tabel database
-    # berdasarkan 'class Task' di atas
     with app.app_context():
         db.create_all()
         
-    # Menjalankan server
     app.run(debug=True)
+
