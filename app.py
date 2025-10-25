@@ -205,12 +205,15 @@ def delete_task_endpoint(task_id):
         return jsonify({'error': f'Gagal memproses request: {str(e)}'}), 500
 
 # =======================================================
-# BAGIAN 6: MENJALANKAN SERVER
+# BAGIAN 6: INISIALISASI DB & MENJALANKAN SERVER
 # =======================================================
 
-if __name__ == '__main__':
-    with app.app_context():
-        db.create_all()
-        
-    app.run(debug=True)
+# Perintah ini akan membuat tabel 'users' DAN 'tasks'
+# Kita letakkan di luar 'if' agar Render bisa menjalankannya
+with app.app_context():
+    db.create_all()
 
+# Blok 'if' ini sekarang HANYA untuk menjalankan server LOKAL (python app.py)
+# Gunicorn dan Waitress tidak akan menjalankan ini.
+if __name__ == '__main__':
+    app.run(debug=True)
